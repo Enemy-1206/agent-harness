@@ -87,16 +87,25 @@ function inline(text: string): string {
     .replace(/\*\*([^*]+)\*\*/g, `${c.bold}${c.brightWhite}$1${c.reset}`);
 }
 
-/** 显示宽度：CJK / 全角 / emoji 按 2 列算，保证表格对齐 */
+/** 东亚语境下终端按 2 列显示的常见符号（wcwidth 经验值） */
+const EXTRA_WIDE = new Set<number>([
+  0x2103, // ℃ 摄氏度
+  0x2109, // ℉ 华氏度
+  0x212b, // Å 埃
+]);
+
+/** 显示宽度：CJK / 全角 / emoji / 常见单位符号按 2 列算，保证表格对齐 */
 function displayWidth(s: string): number {
   let w = 0;
   for (const ch of s) {
     const code = ch.codePointAt(0) ?? 0;
     const wide =
+      EXTRA_WIDE.has(code) ||
       (code >= 0x1100 && code <= 0x115f) ||
       (code >= 0x2e80 && code <= 0xa4cf) ||
       (code >= 0xac00 && code <= 0xd7a3) ||
       (code >= 0xf900 && code <= 0xfaff) ||
+      (code >= 0xfe10 && code <= 0xfe19) ||
       (code >= 0xfe30 && code <= 0xfe6f) ||
       (code >= 0xff00 && code <= 0xff60) ||
       (code >= 0xffe0 && code <= 0xffe6) ||
