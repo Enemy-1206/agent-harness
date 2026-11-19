@@ -87,17 +87,87 @@ function inline(text: string): string {
     .replace(/\*\*([^*]+)\*\*/g, `${c.bold}${c.brightWhite}$1${c.reset}`);
 }
 
+/** 显示宽度：CJK / 全角 / emoji 按 2 列算，保证表格对齐 */
+function displayWidth(s: string): number {
+  let w = 0;
+  for (const ch of s) {
+    const code = ch.codePointAt(0) ?? 0;
+    const wide =
+      (code >= 0x1100 && code <= 0x115f) ||
+      (code >= 0x2e80 && code <= 0xa4cf) ||
+      (code >= 0xac00 && code <= 0xd7a3) ||
+      (code >= 0xf900 && code <= 0xfaff) ||
+      (code >= 0xfe30 && code <= 0xfe6f) ||
+      (code >= 0xff00 && code <= 0xff60) ||
+      (code >= 0xffe0 && code <= 0xffe6) ||
+      (code >= 0x1f300 && code <= 0x1f9ff);
+    w += wide ? 2 : 1;
+  }
+  return w;
+}
+function padDisplay(s: string, width: number): string {
+  return s + " ".repeat(Math.max(0, width - displayWidth(s)));
+}
+/** 判断是否为 markdown 表格分隔行，如 |---|:---:| */
+function isTableSep(line: string): boolean {
+  return /^\s*\|?[\s|:-]+\|?\s*$/.test(line) && line.includes("-");
+}
+function splitRow(line: string): string[] {
+  return line
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .map((x) => x.trim().replace(/\*\*/g, "").replace(/`/g, ""));
+}
+/** 把 markdown 表格渲染成对齐的 ANSI 表格 */
+function renderTable(lines: string[]): void {
+  const rows = lines.filter((l) => !isTableSep(l)).map(splitRow);
+  if (!rows.length) return;
+  const cols = Math.max(...rows.map((r) => r.length));
+  const widths = Array.from({ length: cols }, (_, i) => Math.max(...rows.map((r) => displayWidth(r[i] ?? ""))));
+  const border = (l: string, m: string, r: string) =>
+    `  ${c.gray}${l}${widths.map((w) => "─".repeat(w + 2)).join(m)}${r}${c.reset}`;
+  console.log(border("┌", "┬", "┐"));
+  rows.forEach((row, idx) => {
+    const cells = widths
+      .map((w, i) => {
+        const txt = padDisplay(row[i] ?? "", w);
+        const styled = idx === 0 ? `${c.bold}${c.brightCyan}${txt}${c.reset}` : `${c.white}${txt}${c.reset}`;
+        return ` ${styled} `;
+      })
+      .join(`${c.gray}│${c.reset}`);
+    console.log(`  ${c.gray}│${c.reset}${cells}${c.gray}│${c.reset}`);
+    if (idx === 0) console.log(border("├", "┼", "┤"));
+  });
+  console.log(border("└", "┴", "┘"));
+}
+
 function renderAnswer(text: string): void {
   let inCode = false;
-  for (const raw of (text || "(空回答)").split("\n")) {
-    const line = raw.trimEnd();
+  const lines = (text || "(空回答)").split("\n");
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i].trimEnd();
     if (/^\s*```/.test(line)) {
       inCode = !inCode;
       console.log(`  ${c.gray}${inCode ? "┌─ 代码 ─" : "└─"}${"─".repeat(30)}${c.reset}`);
+      i++;
       continue;
     }
     if (inCode) {
       console.log(`  ${c.white}│ ${line}${c.reset}`);
+      i++;
+      continue;
+    }
+    // 表格块：当前行以 | 开头且下一行是分隔行 → 收集连续表格行一起渲染
+    if (/^\s*\|/.test(line) && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      const tableLines: string[] = [];
+      while (i < lines.length && /^\s*\|/.test(lines[i])) {
+        tableLines.push(lines[i]);
+        i++;
+      }
+      renderTable(tableLines);
       continue;
     }
     if (/^#{1,4}\s/.test(line)) {
@@ -115,6 +185,7 @@ function renderAnswer(text: string): void {
     } else {
       console.log(`  ${inline(line)}`);
     }
+    i++;
   }
 }
 
