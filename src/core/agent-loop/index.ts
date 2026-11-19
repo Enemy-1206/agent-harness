@@ -8,6 +8,8 @@ const MAX_ITERATIONS = 10;
 const FAIL_STREAK_LIMIT = 3;
 /** 到第几轮还没结束就强制总结（留足缓冲，避免刷屏式乱试） */
 const NUDGE_ROUND = 6;
+/** 累计工具调用次数硬上限：无论成败，到达就收束（专治"每轮都抓垃圾但算成功"） */
+const TOOL_CALL_LIMIT = 14;
 
 /**
  * 主循环事件：供 TUI 实时渲染工具调用时间线。
@@ -64,6 +66,7 @@ export async function runAgentLoop(
 ): Promise<string> {
   let failStreak = 0;
   let nudged = false;
+  let toolCalls = 0;
 
   for (let i = 0; i < MAX_ITERATIONS; i++) {
     const round = i + 1;
@@ -100,11 +103,13 @@ export async function runAgentLoop(
         tool_call_id: call.id,
         content: result,
       });
+      toolCalls++;
     }
 
-    // 熔断：连续多轮全部失败，或到了收束轮次 → 强制总结并返回
+    // 三重熔断：连续全失败 / 到达收束轮次 / 累计工具数超限 → 强制总结并返回。
+    // 第三道尤其关键：模型每轮都抓到"看似成功"的垃圾搜索页时，前两道都不会触发。
     failStreak = roundHasSuccess ? 0 : failStreak + 1;
-    if (!nudged && (failStreak >= FAIL_STREAK_LIMIT || round >= NUDGE_ROUND)) {
+    if (!nudged && (failStreak >= FAIL_STREAK_LIMIT || round >= NUDGE_ROUND || toolCalls >= TOOL_CALL_LIMIT)) {
       nudged = true;
       try {
         const answer = await forceSummary(messages, cfg, onEvent);

@@ -24,10 +24,31 @@ export async function fetchHtml(url: string): Promise<string> {
   return res.text();
 }
 
+/** 搜索引擎结果页特征：只有导航/链接列表，没有正文，抓了也是浪费工具 */
+const SEARCH_PAGE_PATTERNS: RegExp[] = [
+  /[?&]q=/i,                       // 通用查询参数
+  /(^|\.)sogou\.com\/web/i,
+  /(^|\.)baidu\.com\/s\b/i,
+  /(^|\.)bing\.com\/search/i,
+  /(^|\.)google\.[a-z.]+\/search/i,
+  /(^|\.)so\.com\/s\b/i,
+  /(^|\.)duckduckgo\.com\//i,
+  /search\.bilibili\.com/i,
+  /\/search\?/i,
+];
+
+function looksLikeSearchPage(url: string): boolean {
+  return SEARCH_PAGE_PATTERNS.some((re) => re.test(url));
+}
+
 async function webFetch(args: Record<string, unknown>): Promise<string> {
   const url = String(args.url ?? "").trim();
   if (!/^https?:\/\//i.test(url)) {
     return "错误：url 必须是 http(s):// 开头的完整地址";
+  }
+  // 拦截搜索引擎结果页：这些页面抓下来只有导航文字，模型会误以为"成功"然后继续瞎试。
+  if (looksLikeSearchPage(url)) {
+    return "抓取失败：这是搜索引擎结果页，没有正文内容。请改用 web_search 搜索关键词，或提供具体的文章/条目网址。";
   }
   try {
     const text = stripHtml(await fetchHtml(url));
