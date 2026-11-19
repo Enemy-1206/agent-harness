@@ -5,6 +5,7 @@ import { runAgentLoop } from "./core/agent-loop/index.js";
 import { Scope } from "./core/scope/index.js";
 import { loadPlugins } from "./core/plugin/index.js";
 import { PresetManager } from "./core/preset/index.js";
+import type { PresetConfig } from "./core/preset/index.js";
 import { builtinToolPlugins } from "./core/tools/index.js";
 import { TuiView } from "./core/tui/index.js";
 import type { ChatMessage, LlmConfig } from "./core/llm/index.js";
@@ -16,6 +17,10 @@ const cfg: LlmConfig = {
   baseUrl: process.env.LLM_BASE_URL || undefined,
   model: process.env.LLM_MODEL || undefined,
 };
+
+const C = "\x1b[";
+const dim = `${C}2m`;
+const reset = `${C}0m`;
 
 /** 解析命令行：--preset <id> 切换预设；--list 列出预设；其余为单次提问 */
 function parseArgs(argv: string[]) {
@@ -40,33 +45,38 @@ async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   const presets = PresetManager.fromDefault();
 
-  // --list：列出所有预设（preset 插件管理的人机入口）
-  if (args.list) {
-    console.log("\n可用预设（preset）：");
-    for (const p of presets.list()) {
-      const mark = p.id === presets.defaultId() ? "  [默认]" : "";
-      console.log(`  ${p.id.padEnd(14)} ${p.name}${mark}`);
-      console.log(`    ${p.description}`);
-      console.log(`    工具: ${p.tools.length ? p.tools.join(", ") : "无"}\n`);
-    }
-    return;
-  }
-
   // 加载插件 → 得到工具注册表（对照 dsh：profile 激活插件，apply(ctx) 注册工具）
   const plugins = loadPlugins(builtinToolPlugins);
   const registered = plugins.allTools();
 
-  // 选定 preset → 按白名单挑工具 → 组装 Scope（人设 + 工具面 + 模型）
-  const preset = presets.get(args.presetId || presets.defaultId());
-  const tools = presets.selectTools(preset, registered);
-  const scope = new Scope(preset.systemPrompt, tools, cfg.model || preset.model || "deepseek-chat");
-  const model = scope.model;
+  // --list：漂亮地列出所有预设
+  if (args.list) {
+    const view = new TuiView(presets.get(presets.defaultId()), cfg.model || presets.defaultId());
+    view.listPresets(presets.list(), presets.defaultId(), presets.defaultId());
+    plugins.unload();
+    return;
+  }
 
-  const messages: ChatMessage[] = [{ role: "system", content: preset.systemPrompt }];
-  const view = new TuiView(preset, model);
+  // 当前会话状态：preset / scope / messages / view（斜杠命令可就地变更）
+  let preset = presets.get(args.presetId || presets.defaultId());
+  let scope!: Scope;
+  let messages: ChatMessage[] = [];
+  const view = new TuiView(preset, cfg.model || preset.model || "deepseek-chat");
+
+  function activate(p: PresetConfig, keepHistory: boolean): void {
+    preset = p;
+    const tools = presets.selectTools(p, registered);
+    scope = new Scope(p.systemPrompt, tools, cfg.model || p.model || "deepseek-chat");
+    if (!keepHistory) messages = [{ role: "system", content: p.systemPrompt }];
+    else messages[0] = { role: "system", content: p.systemPrompt };
+    view.setPreset(p);
+    view.setModel(scope.model);
+  }
+  activate(preset, false);
 
   async function ask(question: string): Promise<void> {
     messages.push({ role: "user", content: question });
+    view.resetRound();
     view.userPrompt(question);
     try {
       const answer = await runAgentLoop(messages, scope, cfg, (e) => view.onEvent(e));
@@ -78,26 +88,57 @@ async function main(): Promise<void> {
   }
 
   if (args.question) {
-    // 单次提问模式：npm run dev -- "问题"
+    // 单次提问模式：npm run start -- "问题"
     view.header();
     await ask(args.question);
-    plugins.unload(); // 撤销插件注册（可逆副作用）
+    plugins.unload();
     return;
   }
 
-  // 交互模式：npm run dev（TUI）
+  // 交互模式：npm run start（TUI + 斜杠命令）
   view.header();
-  console.log("输入问题开始对话，输入 exit 退出；切换预设用 --preset <id>，查看预设用 --list。\n");
   const rl = readline.createInterface({ input: stdin, output: stdout });
-  while (true) {
-    const q = (await rl.question(`${"\x1b[1m\x1b[32m"}你 >${"\x1b[0m"} `)).trim();
-    if (!q) continue;
-    if (q === "exit" || q === "quit") break;
-    await ask(q);
+  const prompt = `${C}1m${C}92m❯${reset} `;
+  try {
+    while (true) {
+      const raw = (await rl.question(prompt)).trim();
+      if (!raw) continue;
+
+      if (raw === "exit" || raw === "quit" || raw === "/exit") break;
+
+      if (raw === "/help" || raw === "/h") {
+        view.help();
+        continue;
+      }
+      if (raw === "/presets" || raw === "/list") {
+        view.listPresets(presets.list(), presets.defaultId(), preset.id);
+        continue;
+      }
+      if (raw.startsWith("/use ") || raw.startsWith("/preset ")) {
+        const id = raw.split(/\s+/)[1];
+        try {
+          const target = presets.get(id);
+          activate(target, false);
+          console.log(`\n  ${dim}已切换到预设 ${reset}${target.name}${dim} (${target.id})${reset}`);
+          view.presetSwitched(target, scope.model);
+        } catch (e) {
+          view.error((e as Error).message);
+        }
+        continue;
+      }
+      if (raw === "/clear") {
+        messages = [{ role: "system", content: preset.systemPrompt }];
+        console.log(`\n  ${dim}已清空对话上下文${reset}\n`);
+        continue;
+      }
+
+      await ask(raw);
+    }
+  } finally {
+    rl.close();
+    plugins.unload();
+    view.goodbye();
   }
-  rl.close();
-  plugins.unload();
-  console.log("再见。\n");
 }
 
 main().catch(console.error);
