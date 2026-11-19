@@ -290,6 +290,9 @@ export class TuiView {
         console.log(`  ${c.magenta}└${c.reset} ${c.gray}${preview}${c.reset}`);
         break;
       }
+      case "notice":
+        console.log(`\n  ${c.brightYellow}◈ ${e.text}${c.reset}\n`);
+        break;
       case "done":
         break;
     }
