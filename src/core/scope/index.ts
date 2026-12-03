@@ -3,7 +3,15 @@
  * 由 preset 决定装哪些工具进来，换一个 preset 就得到一个行为不同的 Agent。
  */
 
-export type ToolHandler = (args: Record<string, unknown>) => Promise<string> | string;
+/** 工具执行上下文：目前只传中断信号，后续可继续扩展 */
+export interface ToolContext {
+  signal?: AbortSignal;
+}
+
+export type ToolHandler = (
+  args: Record<string, unknown>,
+  ctx?: ToolContext,
+) => Promise<string> | string;
 
 export interface ToolDef {
   name: string;

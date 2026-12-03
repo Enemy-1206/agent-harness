@@ -2,3 +2,7 @@ node_modules/
 dist/
 .env
 local/
+
+# 本地备份与临时文件
+backups/
+*.bak.*

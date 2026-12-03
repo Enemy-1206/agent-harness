@@ -1,6 +1,7 @@
 import { chatCompletion } from "../llm/index.js";
 import type { ChatMessage, LlmConfig, ToolCall } from "../llm/index.js";
 import type { Scope, ToolDef } from "../scope/index.js";
+import { isAbortError, throwIfAborted } from "../abort.js";
 
 /** 防止模型无限调用工具 */
 const MAX_ITERATIONS = 10;
@@ -39,7 +40,9 @@ async function forceSummary(
   messages: ChatMessage[],
   cfg: LlmConfig,
   onEvent: LoopEventHandler,
+  signal?: AbortSignal,
 ): Promise<string> {
+  throwIfAborted(signal);
   onEvent({ type: "notice", text: "正在基于已收集的信息生成回答…" });
   messages.push({
     role: "user",
@@ -47,37 +50,257 @@ async function forceSummary(
       "请立即基于以上所有信息给出最终回答，不要再调用任何工具。" +
       "如果信息不足，请如实说明目前能确认的内容和不确定之处，不要编造。",
   });
-  const final = await chatCompletion(messages, [], cfg);
+  const final = await chatCompletion(messages, [], cfg, signal);
+  throwIfAborted(signal);
   // 模型万一仍返回 tool_calls，忽略，只取正文
-  const answer = (final.content ?? "").trim() || "（模型未能生成回答）";
-  messages.push({ role: "assistant", content: answer });
+  const answer = (final.content ?? "").trim() ||
+    "（这轮模型没有给出有效回答，请再问一次；如果是联网查询，可以换个说法试试）";
+  messages.push({
+    role: "assistant",
+    content: answer,
+    reasoning_content: final.reasoning_content ?? "",
+  });
   return answer;
+}
+
+/** 程序级预搜索：用户刚提问时先自动搜一次，不靠模型自觉（模型常以"这不是事实"为由拒答） */
+function shouldPreSearch(text: string): boolean {
+  const q = text.trim();
+  if (!q) return false;
+  // 打招呼 / 斜杠命令 / 纯算式 / 写代码翻译 → 不必搜
+  if (/^(\/|你好|hi|hello|嗨|在吗|谢谢|再见|bye)/i.test(q)) return false;
+  if (/^[\d\s+\-*/^()=.\%]+$/.test(q)) return false;
+  // 中文算式：1+1等于几 / 2乘3等于多少 / 1+1=?
+  if (/^\d[\d\s+\-*/×÷^()=.\%]*\s*(等于|是|得)?\s*(几|多少|什么)?\s*[?？]?$/.test(q)) return false;
+  if (/(帮我|请|写|改|生成).*(代码|函数|脚本|程序|正则|翻译)/.test(q)) return false;
+  return true;
+}
+
+/** 把用户口语化提问清理成搜索关键词 */
+function buildSearchQuery(text: string): string {
+  return text
+    .replace(/[?？！!。，,、~～"'"']/g, " ")
+    .replace(/^(帮我|请问一下|请问|查一下|查查|搜一下|搜索一下|搜索|告诉我|我想知道|问一下)/g, "")
+    .replace(/(是什么梗|是什么意思|是什么|为什么|怎么样|有哪些|多少钱|怎么办|一下|吗|呢|啊)$/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 40);
+}
+
+/**
+ * 用一次轻量 LLM 把口语问题拆成搜索关键词。
+ * 中文网络梗连写（如「奶蛙闪身步」）靠规则切词会切碎，只有模型能理解「奶蛙 + 闪身步」。
+ * 失败/超时一律回退到 buildSearchQuery，不影响主流程。
+ */
+async function planQueries(question: string, cfg: LlmConfig, signal?: AbortSignal): Promise<string[]> {
+  const prompt =
+    `把下面的用户问题拆成用于联网搜索的关键词。要求：\n` +
+    `1. 输出 JSON 数组，2-3 个字符串，不要解释。\n` +
+    `2. 每个关键词 2-6 个字，是能独立搜到内容的词或短语。\n` +
+    `3. 中文网络梗/专有名词要整体保留，不要按字切开。例如「奶蛙闪身步」→ ["奶蛙","闪身步"]；` +
+    `「二阶功法是什么梗」→ ["二阶功法","梗"]。\n` +
+    `4. 把最能搜到出处的核心词放第一个。\n\n` +
+    `用户问题：${question}`;
+  try {
+    const reply = await chatCompletion(
+      [
+        { role: "system", content: "你是搜索关键词规划器，只输出 JSON 数组。" },
+        { role: "user", content: prompt },
+      ],
+      [], cfg, signal,
+    );
+    throwIfAborted(signal);
+    const text = (reply.content ?? "").trim().replace(/^```[a-z]*\s*|\s*```$/gi, "");
+    const arr = JSON.parse(text);
+    if (!Array.isArray(arr)) return [];
+    const cleaned = arr
+      .filter((x): x is string => typeof x === "string" && x.trim().length >= 2 && x.trim().length <= 12)
+      .map((x) => x.trim())
+      .slice(0, 3);
+    return cleaned;
+  } catch (e) {
+    if (isAbortError(e)) throw e;
+    return []; // 规划失败 → 调用方回退到规则分词
+  }
+}
+
+/** 搜索词归一化：去掉标点/疑问词/空白，用于判断两次搜索是否等价 */
+function searchKey(q: string): string {
+  return (q ?? "")
+    .toLowerCase()
+    .replace(/[\s?？!！。，,、~～"'《》<>:：；;·\-]/g, "")
+    .replace(/(是什么梗|是什么意思|是什么|为什么|怎么样|有哪些|吗|呢|啊|对比|实测|搜索|搜索一下|查一下|查查)/g, "")
+    .slice(0, 24);
 }
 
 /**
  * 简化版主循环：直接维护 OpenAI 兼容的 messages 数组，
  * 不再经过 Session 事件流。messages 由调用方持有，可跨轮复用。
  */
+/**
+ * 估算兜底：当回答属于「量化问题 + 拒答型结论」时，再补一段带假设的估算。
+ * 只在最后一步追加，不改动前面的联网/工具流程；估算失败不影响原回答。
+ */
+const REFUSAL_RE =
+  /无法(精确|准确|直接)?换算|不能(精确|准确|直接)?换算|没法换算|不存在官方|没有公开|未公开|不公开|没有(官方|固定|统一|对应)|查不到|找不到|无法(给出|计算|确认)|不建议直接|不是同一|无(固定|统一|官方).{0,6}(比例|汇率|换算|定价)|约合|大约|约为|粗略|假设|取决于|不确定|倍率未|只能估|只能推算|量级/;
+const QUANT_RE = /多少|几|换算|对应|等于|折算|token|积分|价格|单价|汇率|比例|值多少|多少钱/i;
+
+function needsEstimate(question: string, answer: string): boolean {
+  if (!answer.trim() || !question.trim()) return false;
+  if (!QUANT_RE.test(question)) return false;
+  if (!REFUSAL_RE.test(answer)) return false;
+  // 已经给过估算就别重复补
+  if (/估算[（(]仅供参考|##\s*估算|估算结果[:：]/.test(answer)) return false;
+  return true;
+}
+
+async function appendEstimate(
+  question: string,
+  answer: string,
+  messages: ChatMessage[],
+  cfg: LlmConfig,
+  onEvent: LoopEventHandler,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (!needsEstimate(question, answer)) return answer;
+  throwIfAborted(signal);
+  onEvent({ type: "notice", text: "正在生成参考估算（仅供参考，非官方数据）…" });
+
+  // 只带必要上下文：原始问题 + 本轮已收集的工具结果摘要 + 原回答，避免整段历史重复发送
+  const toolNotes = messages
+    .filter((m) => m.role === "tool")
+    .map((m) => (m.content ?? "").replace(/\s+/g, " ").slice(0, 400))
+    .slice(-8)
+    .join("\n");
+  const prompt =
+    `原始问题：${question}\n\n` +
+    `上一轮回答的结论（无法给出精确值）：\n${answer.slice(0, 1600)}\n\n` +
+    (toolNotes ? `联网检索到的线索（可能不完整）：\n${toolNotes}\n\n` : "") +
+    "请基于公开可查的信息与合理假设，补一段估算。要求：\n" +
+    "1. 开头用二级标题 `## 估算（仅供参考）`；\n" +
+    "2. 明确列出 2-4 条假设（含来源/量级，如官方公开的单价、常见积分购买价），不要编造官方换算比例；\n" +
+    "3. 给出计算式和一个区间结果（保守 / 中性 / 乐观），带单位；\n" +
+    "4. 结尾注明「以上为估算，非官方数据，实际以官方定价为准」；\n" +
+    "5. 不要重复上一轮的长篇解释，控制在 400 字以内。";
+  const estMessages: ChatMessage[] = [
+    { role: "system", content: "你是一个严谨的估算助手。只基于公开信息与明示假设做量级估算，不冒充官方数据。" },
+    { role: "user", content: prompt },
+  ];
+
+  try {
+    const reply = await chatCompletion(estMessages, [], cfg, signal);
+    throwIfAborted(signal);
+    const est = (reply.content ?? "").trim();
+    if (!est) return answer;
+    const merged = `${answer}\n\n---\n\n${est}`;
+    // 同步最后一条 assistant 消息，保证下一轮上下文里也能看到估算内容
+    const last = messages[messages.length - 1];
+    if (last?.role === "assistant") last.content = merged;
+    return merged;
+  } catch (e) {
+    if (isAbortError(e)) throw e;
+    return answer; // 估算失败静默降级，不影响主回答
+  }
+}
+
 export async function runAgentLoop(
   messages: ChatMessage[],
   scope: Scope,
   cfg: LlmConfig,
   onEvent: LoopEventHandler = () => {},
+  signal?: AbortSignal,
+): Promise<string> {
+  // 取本轮真实提问（跳过 forceSummary 注入的催促 user 消息）
+  const question = [...messages]
+    .reverse()
+    .find((m) => m.role === "user" && !m.content?.startsWith("请立即基于以上所有信息给出最终回答"))
+    ?.content ?? "";
+  const answer = await runAgentLoopCore(messages, scope, cfg, onEvent, signal);
+  return appendEstimate(question, answer, messages, cfg, onEvent, signal);
+}
+
+async function runAgentLoopCore(
+  messages: ChatMessage[],
+  scope: Scope,
+  cfg: LlmConfig,
+  onEvent: LoopEventHandler,
+  signal?: AbortSignal,
 ): Promise<string> {
   let failStreak = 0;
   let nudged = false;
   let toolCalls = 0;
+  /** 本轮预搜索结果：模型再搜相似词时直接复用，省掉重复网络请求 */
+  let preSearch: { key: string; result: string } | null = null;
+
+  // 程序级预搜索：新一轮提问（messages 末尾是 user）先自动搜一次，结果作为工具消息回灌。
+  // 这样即使模型想直接凭记忆答/拒答，也至少有一次真实联网调用，且它必须基于结果回答。
+  const lastMsg = messages[messages.length - 1];
+  if (lastMsg?.role === "user" && shouldPreSearch(lastMsg.content ?? "")) {
+    const searchTool = scope.getTool("web_search");
+    if (searchTool) {
+      throwIfAborted(signal);
+      // LLM 规划关键词：把「奶蛙闪身步」正确拆成「奶蛙」+「闪身步」，规则分词做不到
+      onEvent({ type: "notice", text: "正在规划搜索关键词…" });
+      let queries = await planQueries(lastMsg.content ?? "", cfg, signal);
+      if (!queries.length) {
+        const fallback = buildSearchQuery(lastMsg.content ?? "") || (lastMsg.content ?? "").slice(0, 40);
+        queries = [fallback];
+      }
+      const callId = `pre_${Date.now()}`;
+      onEvent({ type: "tool-start", name: "web_search", args: JSON.stringify({ queries }) });
+      const results: string[] = [];
+      for (const q of queries) {
+        throwIfAborted(signal);
+        try {
+          results.push(await searchTool.handler({ query: q }, { signal }));
+        } catch (e) {
+          if (isAbortError(e)) throw e;
+          results.push(`工具执行出错：${(e as Error).message}`);
+        }
+      }
+      // 合并多关键词搜索结果，去掉重复的「搜索「...」的结果：」头
+      const result = results.length === 1
+        ? results[0]
+        : `多关键词搜索结果：\n\n${results.map((r) => r.replace(/^搜索「[^」]*」的结果：\s*/, "")).join("\n\n")}`;
+      throwIfAborted(signal);
+      const ok = isToolOk(result);
+      onEvent({ type: "tool-end", name: "web_search", ok, result });
+      // 按 OpenAI 协议回灌：先 assistant 发起调用的占位消息，再 tool 结果
+      messages.push({
+        role: "assistant",
+        content: "",
+        reasoning_content: "",
+        tool_calls: [{ id: callId, type: "function", function: { name: "web_search", arguments: JSON.stringify({ queries }) } }],
+      });
+      messages.push({ role: "tool", tool_call_id: callId, content: result });
+      for (const q of queries) preSearch = { key: searchKey(q), result };
+      toolCalls++;
+      if (!ok) failStreak++;
+    }
+  }
 
   for (let i = 0; i < MAX_ITERATIONS; i++) {
+    throwIfAborted(signal);
     const round = i + 1;
     onEvent({ type: "round", n: round });
     onEvent({ type: "llm-start" });
-    const assistant = await chatCompletion(messages, scope.toOpenAITools(), cfg);
+    const assistant = await chatCompletion(messages, scope.toOpenAITools(), cfg, signal);
+    throwIfAborted(signal);
 
     // 情况一：模型直接回答，循环结束
     if (!assistant.tool_calls?.length) {
-      const answer = assistant.content ?? "";
-      messages.push({ role: "assistant", content: answer });
+      let answer = (assistant.content ?? "").trim();
+      // 推理模型偶尔只给思考不给正文（content 为空），此时再催一次，避免界面显示「（空回答）」
+      if (!answer) {
+        onEvent({ type: "notice", text: "模型这轮没给出正文，正在重试…" });
+        answer = await forceSummary(messages, cfg, onEvent, signal); // 内部已写入 messages，勿重复 push
+      } else {
+        messages.push({
+          role: "assistant",
+          content: answer,
+          reasoning_content: assistant.reasoning_content ?? "",
+        });
+      }
       onEvent({ type: "llm-end", toolCalls: 0 });
       onEvent({ type: "done" });
       return answer;
@@ -88,13 +311,25 @@ export async function runAgentLoop(
     messages.push({
       role: "assistant",
       content: assistant.content ?? "",
+      reasoning_content: assistant.reasoning_content ?? "",
       tool_calls: assistant.tool_calls,
     });
 
     let roundHasSuccess = false;
     for (const call of assistant.tool_calls) {
+      throwIfAborted(signal);
       onEvent({ type: "tool-start", name: call.function.name, args: call.function.arguments || "{}" });
-      const result = await executeTool(scope, call);
+      // 模型再搜与预搜索等价的关键词 → 直接复用结果，不再发一轮网络请求
+      let result: string;
+      const callArgs = (() => { try { return JSON.parse(call.function.arguments || "{}"); } catch { return {}; } })();
+      const key = call.function.name === "web_search" ? searchKey(String(callArgs.query ?? "")) : "";
+      if (preSearch && key && key === preSearch.key) {
+        result = `${preSearch.result}\n（本轮已搜索过相同关键词，直接复用结果）`;
+        onEvent({ type: "notice", text: "复用预搜索结果，跳过重复搜索" });
+      } else {
+        result = await executeTool(scope, call, signal);
+      }
+      throwIfAborted(signal);
       const ok = isToolOk(result);
       if (ok) roundHasSuccess = true;
       onEvent({ type: "tool-end", name: call.function.name, ok, result });
@@ -112,10 +347,11 @@ export async function runAgentLoop(
     if (!nudged && (failStreak >= FAIL_STREAK_LIMIT || round >= NUDGE_ROUND || toolCalls >= TOOL_CALL_LIMIT)) {
       nudged = true;
       try {
-        const answer = await forceSummary(messages, cfg, onEvent);
+        const answer = await forceSummary(messages, cfg, onEvent, signal);
         onEvent({ type: "done" });
         return answer;
       } catch (e) {
+        if (isAbortError(e)) throw e;
         // 强制总结也失败：降级为"尽力回答"，至少不空手抛错
         onEvent({ type: "done" });
         return `已收集到一些信息，但生成最终回答时出错：${(e as Error).message}`;
@@ -126,23 +362,25 @@ export async function runAgentLoop(
   // 兜底：理论上会在第 NUDGE_ROUND 轮收束，走到这里说明异常，仍强制总结
   onEvent({ type: "notice", text: "达到轮次上限，正在收束回答…" });
   try {
-    const answer = await forceSummary(messages, cfg, onEvent);
+    const answer = await forceSummary(messages, cfg, onEvent, signal);
     onEvent({ type: "done" });
     return answer;
   } catch (e) {
+    if (isAbortError(e)) throw e;
     onEvent({ type: "done" });
     return `达到轮次上限，且生成回答失败：${(e as Error).message}`;
   }
 }
 
-/** 执行单个工具调用，任何错误都转成文本回传给模型 */
-async function executeTool(scope: Scope, call: ToolCall): Promise<string> {
+/** 执行单个工具调用；用户中断要原样抛出，其他错误才转成文本回传给模型 */
+async function executeTool(scope: Scope, call: ToolCall, signal?: AbortSignal): Promise<string> {
   const tool: ToolDef | undefined = scope.getTool(call.function.name);
   if (!tool) return `错误：未知工具 ${call.function.name}`;
   try {
     const args = JSON.parse(call.function.arguments || "{}");
-    return await tool.handler(args);
+    return await tool.handler(args, { signal });
   } catch (e) {
+    if (isAbortError(e)) throw e;
     return `工具执行出错：${(e as Error).message}`;
   }
 }
