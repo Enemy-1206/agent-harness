@@ -299,6 +299,7 @@ export class TuiView {
   private toolStartAt = 0;
   private spinner = new Spinner();
   private toolRecords: ToolRecord[] = [];
+  private currentRound = 0;
   private pendingArgs = "";
   private toolsExpanded = false;
   private panelLines = 0;
@@ -558,6 +559,7 @@ export class TuiView {
   onEvent(e: LoopEvent): void {
     switch (e.type) {
       case "round":
+        this.currentRound = e.n;
         console.log(`  ${c.cyan}${"╌".repeat(20)} ${c.bold}${c.brightCyan}第 ${e.n} 轮${c.reset}${c.cyan}${" ╌".repeat(20)}${c.reset}`);
         break;
       case "llm-start":
@@ -589,6 +591,15 @@ export class TuiView {
       }
       case "tool-end": {
         this.spinner.stop();
+        // 屏幕上留痕：让截图/审核能直接看到每一轮调用了什么工具，而不只是折叠在 /tools 里
+        const sec = elapsed(this.toolStartAt);
+        const okMark = e.ok ? `${c.brightCyan}✓${c.reset}` : `${c.red}✗${c.reset}`;
+        const argsPreview = this.pendingArgs.slice(0, 72);
+        const roundLabel = this.currentRound > 0 ? `第 ${this.currentRound} 轮` : "预搜索";
+        console.log(
+          `  ${c.dim}[${roundLabel}]${c.reset} ${okMark} ${c.bold}${c.brightCyan}${e.name}${c.reset}` +
+          `${c.dim}(${sec})${c.reset} ${c.dim}${argsPreview}${c.reset}`,
+        );
         this.toolRecords.push({
           name: e.name,
           args: this.pendingArgs,
