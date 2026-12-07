@@ -124,6 +124,55 @@ async function planQueries(question: string, cfg: LlmConfig, signal?: AbortSigna
   }
 }
 
+/** 是否为梗类问题：命中则走「多搜索词 + 知识交叉验证」专用通道 */
+function isMemeQuestion(question: string): boolean {
+  return /(什么梗|网络梗|是梗|个梗|梗|出自|出处|什么意思|什么说法|哪来的|来源|流行语|网络用语)/.test(question);
+}
+
+/**
+ * 梗类知识交叉验证：先让模型给自身理解，再用搜索结果校正，输出可靠结论。
+ * 目的：主流梗用知识直接答，小众梗靠搜索纠偏（避免把「二阶功法」编成「二阶段谐音」）。
+ * 失败时返回空串，不影响主流程。
+ */
+async function memeVerify(
+  question: string,
+  searchResults: string[],
+  cfg: LlmConfig,
+  signal?: AbortSignal,
+): Promise<string> {
+  throwIfAborted(signal);
+  const evidence = searchResults
+    .map((r) => r.replace(/^搜索「[^」]*」的结果：\s*/, "").replace(/\s+/g, " ").slice(0, 500))
+    .join("\n---\n")
+    .slice(0, 3000);
+  const prompt =
+    `用户问：${question}\n\n` +
+    `联网检索到的线索（可能全是无关内容）：\n${evidence || "（无）"}\n\n` +
+    `请做交叉验证，输出 JSON：{"known": true/false, "answer": "结论", "source": "搜索|知识|两者"}。\n` +
+    `规则：\n` +
+    `1. 先想你是否知道这个词的含义。注意：即使它不是严格意义的「网络梗」，只要是某个圈子的通用说法/设定/用语（如仙侠里的「二阶功法」、游戏里的术语），也算你知道，known=true。\n` +
+    `2. 检索线索里有明确相关内容的，以此为准校正你的理解；若线索只是字典、单字释义、无关页面，视为无效，改用你自己的知识。\n` +
+    `3. 只有你完全不知道、或纯属生造词时 known=false。不要因为「没有权威出处」就判 false——用户想知道的是含义，不是出处证明。\n` +
+    `4. answer 用 2-3 句话直接说清「是什么 + 常见用法/来由」，不要长篇，不要写「检索结果无权威解释」这类话。`;
+  try {
+    const reply = await chatCompletion(
+      [
+        { role: "system", content: "你是梗知识校验器，只输出 JSON，不编造。" },
+        { role: "user", content: prompt },
+      ],
+      [], cfg, signal,
+    );
+    throwIfAborted(signal);
+    const text = (reply.content ?? "").trim().replace(/^```[a-z]*\s*|\s*```$/gi, "");
+    const obj = JSON.parse(text) as { known?: boolean; answer?: string; source?: string };
+    if (obj.known !== true || !obj.answer?.trim()) return "";
+    return `【梗知识交叉验证结论 · 来源：${obj.source ?? "知识"}】\n${obj.answer.trim()}`;
+  } catch (e) {
+    if (isAbortError(e)) throw e;
+    return ""; // 校验失败不影响主流程
+  }
+}
+
 /** 搜索词归一化：去掉标点/疑问词/空白，用于判断两次搜索是否等价 */
 function searchKey(q: string): string {
   return (q ?? "")
@@ -203,6 +252,9 @@ async function appendEstimate(
   }
 }
 
+/** 精确答案缓存：只缓存完全相同的问题文本（不做近似匹配，避免答非所问） */
+const answerCache = new Map<string, string>();
+
 export async function runAgentLoop(
   messages: ChatMessage[],
   scope: Scope,
@@ -215,8 +267,16 @@ export async function runAgentLoop(
     .reverse()
     .find((m) => m.role === "user" && !m.content?.startsWith("请立即基于以上所有信息给出最终回答"))
     ?.content ?? "";
+  // 精确命中：同一会话、同一模型下完全相同的提问才用缓存（换模型后重新生成）
+  const cacheKey = `${cfg.model ?? ""}|${question}`;
+  if (question && answerCache.has(cacheKey)) {
+    onEvent({ type: "notice", text: "命中完全相同问题的缓存，跳过联网与模型调用" });
+    return answerCache.get(cacheKey)!;
+  }
   const answer = await runAgentLoopCore(messages, scope, cfg, onEvent, signal);
-  return appendEstimate(question, answer, messages, cfg, onEvent, signal);
+  const final = await appendEstimate(question, answer, messages, cfg, onEvent, signal);
+  if (question) answerCache.set(cacheKey, final);
+  return final;
 }
 
 async function runAgentLoopCore(
@@ -229,8 +289,8 @@ async function runAgentLoopCore(
   let failStreak = 0;
   let nudged = false;
   let toolCalls = 0;
-  /** 本轮预搜索结果：模型再搜相似词时直接复用，省掉重复网络请求 */
-  let preSearch: { key: string; result: string } | null = null;
+  /** 本轮所有已搜过的关键词 → 结果。模型/预搜索再搜同词时直接复用，不拦新词 */
+  const searchPool = new Map<string, string>();
 
   // 程序级预搜索：新一轮提问（messages 末尾是 user）先自动搜一次，结果作为工具消息回灌。
   // 这样即使模型想直接凭记忆答/拒答，也至少有一次真实联网调用，且它必须基于结果回答。
@@ -239,9 +299,18 @@ async function runAgentLoopCore(
     const searchTool = scope.getTool("web_search");
     if (searchTool) {
       throwIfAborted(signal);
+      const memeMode = isMemeQuestion(lastMsg.content ?? "");
       // LLM 规划关键词：把「奶蛙闪身步」正确拆成「奶蛙」+「闪身步」，规则分词做不到
-      onEvent({ type: "notice", text: "正在规划搜索关键词…" });
+      onEvent({ type: "notice", text: memeMode ? "梗类问题：正在规划多组搜索词…" : "正在规划搜索关键词…" });
       let queries = await planQueries(lastMsg.content ?? "", cfg, signal);
+      if (memeMode) {
+        // 梗类专用组合：原词 + 原词梗 + 原词出自，一次覆盖含义/出处两种查法
+        const raw = (lastMsg.content ?? "")
+          .replace(/[?？！!。，,、"'"']/g, " ")
+          .replace(/(是什么梗|是什么意思|什么梗|什么说法|出自哪里|出自|出处|哪来的|梗|吗|呢|啊)/g, " ")
+          .replace(/\s+/g, " ").trim();
+        if (raw) queries = [...new Set([raw, `${raw} 梗`, `${raw} 出自`, ...queries])].slice(0, 4);
+      }
       if (!queries.length) {
         const fallback = buildSearchQuery(lastMsg.content ?? "") || (lastMsg.content ?? "").slice(0, 40);
         queries = [fallback];
@@ -273,9 +342,19 @@ async function runAgentLoopCore(
         tool_calls: [{ id: callId, type: "function", function: { name: "web_search", arguments: JSON.stringify({ queries }) } }],
       });
       messages.push({ role: "tool", tool_call_id: callId, content: result });
-      for (const q of queries) preSearch = { key: searchKey(q), result };
+      for (const q of queries) searchPool.set(searchKey(q), result);
       toolCalls++;
       if (!ok) failStreak++;
+
+      // 梗类：知识交叉验证——先给自身理解再用搜索结果校正，把可靠结论注入上下文
+      if (memeMode) {
+        onEvent({ type: "notice", text: "正在交叉验证梗知识…" });
+        const verified = await memeVerify(lastMsg.content ?? "", results, cfg, signal);
+        if (verified) {
+          messages.push({ role: "user", content: `请用下面的校验结论作为答梗的核心依据（结合你自己的知识组织语言）：\n${verified}` });
+          onEvent({ type: "notice", text: "梗知识校验完成" });
+        }
+      }
     }
   }
 
@@ -319,15 +398,18 @@ async function runAgentLoopCore(
     for (const call of assistant.tool_calls) {
       throwIfAborted(signal);
       onEvent({ type: "tool-start", name: call.function.name, args: call.function.arguments || "{}" });
-      // 模型再搜与预搜索等价的关键词 → 直接复用结果，不再发一轮网络请求
+      // 改良去重：只在关键词与本轮已搜过的完全等价时才复用；新关键词照常搜，不影响正确率
       let result: string;
       const callArgs = (() => { try { return JSON.parse(call.function.arguments || "{}"); } catch { return {}; } })();
       const key = call.function.name === "web_search" ? searchKey(String(callArgs.query ?? "")) : "";
-      if (preSearch && key && key === preSearch.key) {
-        result = `${preSearch.result}\n（本轮已搜索过相同关键词，直接复用结果）`;
-        onEvent({ type: "notice", text: "复用预搜索结果，跳过重复搜索" });
+      const reused = key ? searchPool.get(key) : undefined;
+      if (reused) {
+        result = `${reused}\n（本轮已搜索过相同关键词，直接复用结果）`;
+        onEvent({ type: "notice", text: "复用已搜过的结果，跳过重复搜索" });
       } else {
         result = await executeTool(scope, call, signal);
+        // 新搜的结果也进池，后续再搜同词同样复用
+        if (key) searchPool.set(key, result);
       }
       throwIfAborted(signal);
       const ok = isToolOk(result);
